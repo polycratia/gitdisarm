@@ -1,14 +1,16 @@
 // Package gitattr reads the attributes a repository that arrived as files
 // would apply to its own paths — from per-directory .gitattributes, from
-// $GIT_DIR/info/attributes and from core.attributesFile, with git's own
-// precedence and pattern rules — and answers which of the drivers the
-// configuration defines those attributes bind to files that exist. Patterns
-// are matched and paths are read; no value is ever run.
+// $GIT_DIR/info/attributes, from core.attributesFile, and from the tree
+// attr.tree or GIT_ATTR_SOURCE names — with git's own precedence and pattern
+// rules, and answers which of the drivers the configuration defines those
+// attributes bind to files that exist. Patterns are matched and paths are
+// read; no value is ever run.
 package gitattr
 
 import (
 	"bufio"
 	"errors"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -77,11 +79,15 @@ type Driver struct {
 	// Files are the existing files whose attributes name this driver, relative
 	// to the top of the work tree and slash-separated.
 	Files []string
+	// EveryPath reports that the driver has to be taken as armed for every
+	// path, because the attributes that would bind it could not be read.
+	EveryPath bool
 }
 
-// Armed reports whether the attributes bind the driver to a file that exists.
-// A driver bound to nothing is defined, not armed.
-func (d Driver) Armed() bool { return len(d.Files) > 0 }
+// Armed reports whether the attributes bind the driver to a file that exists,
+// or could not be read at all. A driver bound to nothing is defined, not
+// armed.
+func (d Driver) Armed() bool { return d.EveryPath || len(d.Files) > 0 }
 
 // Attributes is the attribute state of one checkout: every attribute file it
 // carries, the macros they define, and the files they can speak about.
@@ -91,10 +97,18 @@ type Attributes struct {
 	// GitDir is the git directory, absolute, empty when none was given.
 	GitDir string
 	// Sources are the attribute files that were read, in the order they were
-	// read.
+	// read; one read from a named tree is labelled <tree>:<path>.
 	Sources []string
 	// Ignored are the negative patterns found, which decide nothing.
 	Ignored []Ignored
+	// AttrTree is the tree the attributes were to come from, as attr.tree or
+	// GIT_ATTR_SOURCE named it, empty when neither named one.
+	AttrTree string
+	// AttrTreeUnreadable reports that a tree was named and could not be read,
+	// so that nothing is known about what the attributes bind.
+	AttrTreeUnreadable bool
+	// AttrTreeReason says why it could not be read.
+	AttrTreeReason string
 
 	files  []string
 	macros map[string][]assign
@@ -128,8 +142,18 @@ var builtinBinary = []assign{
 // Load reads every attribute file a checkout has: core.attributesFile when the
 // entries set one, the .gitattributes of every directory of the work tree, and
 // $GIT_DIR/info/attributes. A file that is not there decides nothing, as it
-// decides nothing for git.
+// decides nothing for git. GIT_ATTR_SOURCE is read from the environment of
+// this process, which is the environment a git run would see.
 func Load(gitDir, worktree string, entries []gitconfig.Entry) (*Attributes, error) {
+	return LoadEnv(gitDir, worktree, entries, os.Environ())
+}
+
+// LoadEnv is Load with the environment given as data, so the environment a git
+// run would see is scanned like any other input. When it or the entries name a
+// tree, that tree's .gitattributes stand in for the ones the work tree
+// carries; a tree that cannot be read leaves AttrTreeUnreadable set and
+// nothing in their place.
+func LoadEnv(gitDir, worktree string, entries []gitconfig.Entry, env []string) (*Attributes, error) {
 	root, err := filepath.Abs(worktree)
 	if err != nil {
 		return nil, err
@@ -149,8 +173,18 @@ func Load(gitDir, worktree string, entries []gitconfig.Entry) (*Attributes, erro
 			return nil, err
 		}
 	}
-	if err := a.walk(); err != nil {
+	a.AttrTree = attrSource(entries, env)
+	// The files are walked either way, because they are the paths the
+	// attributes decide for; their own .gitattributes are read only when no
+	// tree stands in for them.
+	if err := a.walk(a.AttrTree == ""); err != nil {
 		return nil, err
+	}
+	if a.AttrTree != "" {
+		if err := a.readAttrTree(); err != nil {
+			a.AttrTreeUnreadable = true
+			a.AttrTreeReason = err.Error()
+		}
 	}
 	if a.GitDir != "" {
 		if err := a.read(&a.info, filepath.Join(a.GitDir, "info", "attributes"), "", true); err != nil {
@@ -193,10 +227,22 @@ func (a *Attributes) Check(path string) map[string]Attr {
 // attribute names it on no file that exists comes back with no files at all,
 // which is a driver defined rather than armed. An attribute a `!name` line
 // left undecided binds nothing.
+//
+// A named tree that could not be read is not a tree that binds nothing: every
+// defined driver comes back armed for every path, with EveryPath set. A
+// repository can put its attributes where this cannot read them; it cannot
+// thereby hide its drivers.
 func (a *Attributes) Report(entries []gitconfig.Entry) []Driver {
 	drivers := definedDrivers(entries)
 	if len(drivers) == 0 {
 		return nil
+	}
+	if a.AttrTreeUnreadable {
+		for i := range drivers {
+			drivers[i].EveryPath = true
+			drivers[i].Files = append(drivers[i].Files, a.files...)
+		}
+		return drivers
 	}
 	for _, f := range a.files {
 		attrs := a.Check(f)
@@ -228,11 +274,12 @@ func (a *Attributes) fill(out map[string]Attr, attrs []assign, depth int) {
 	}
 }
 
-// walk reads the .gitattributes of every directory of the work tree and
-// records every file that exists. The checkout's own git directory and any
-// directory named .git are left out, and symlinked directories are not
-// followed, because a walk that followed them need not terminate.
-func (a *Attributes) walk() error {
+// walk records every file of the work tree and, when the attributes are to
+// come from the files rather than from a named tree, reads the .gitattributes
+// of every directory. The checkout's own git directory and any directory named
+// .git are left out, and symlinked directories are not followed, because a
+// walk that followed them need not terminate.
+func (a *Attributes) walk(attrs bool) error {
 	return filepath.WalkDir(a.Root, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			if path == a.Root {
@@ -263,7 +310,7 @@ func (a *Attributes) walk() error {
 		}
 		rel = filepath.ToSlash(rel)
 		a.files = append(a.files, rel)
-		if d.Name() != ".gitattributes" {
+		if !attrs || d.Name() != ".gitattributes" {
 			return nil
 		}
 		dir := slashDir(rel)
@@ -295,8 +342,14 @@ func (a *Attributes) read(dst *[]line, file, base string, macros bool) error {
 	if st.IsDir() {
 		return nil
 	}
-	a.Sources = append(a.Sources, file)
-	sc := bufio.NewScanner(f)
+	return a.readLines(dst, f, file, base, macros)
+}
+
+// readLines parses the lines of one attribute file, wherever its bytes came
+// from, and records where they came from.
+func (a *Attributes) readLines(dst *[]line, r io.Reader, source, base string, macros bool) error {
+	a.Sources = append(a.Sources, source)
+	sc := bufio.NewScanner(r)
 	sc.Buffer(make([]byte, 0, 64*1024), 8*1024*1024)
 	num := 0
 	for sc.Scan() {
@@ -305,13 +358,13 @@ func (a *Attributes) read(dst *[]line, file, base string, macros bool) error {
 		switch {
 		case !p.ok:
 		case p.neg:
-			a.Ignored = append(a.Ignored, Ignored{File: file, Line: num, Pattern: p.line.pattern})
+			a.Ignored = append(a.Ignored, Ignored{File: source, Line: num, Pattern: p.line.pattern})
 		case p.macro != "":
 			if macros {
 				a.macros[p.macro] = p.line.attrs
 			}
 		default:
-			p.line.file, p.line.num = file, num
+			p.line.file, p.line.num = source, num
 			*dst = append(*dst, p.line)
 		}
 	}
