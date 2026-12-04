@@ -75,7 +75,7 @@ That is `repo.DisarmEmbeddedBare`: it makes git refuse a repository it was not p
 
 ## Package `gitattr`
 
-A driver the configuration defines runs nothing until the attributes bind it to a file that is there. `gitattr` reads the attributes a checkout would apply to its own paths — from `core.attributesFile`, from the `.gitattributes` of every directory of the work tree, and from `$GIT_DIR/info/attributes`, each read at the precedence git reads it — and answers which of the drivers the configuration defines those attributes name on files that exist.
+A driver the configuration defines runs nothing until the attributes bind it to a file that is there. `gitattr` reads the attributes a checkout would apply to its own paths — from `core.attributesFile`, from the `.gitattributes` of every directory of the work tree, from `$GIT_DIR/info/attributes`, and from the tree `attr.tree` or `GIT_ATTR_SOURCE` names, each read at the precedence git reads it — and answers which of the drivers the configuration defines those attributes name on files that exist.
 
 ```go
 a, err := gitattr.Load(l.GitDir, l.Worktree, entries)
@@ -91,6 +91,12 @@ for _, d := range a.Report(entries) {
 Patterns are matched as git matches them: one holding a slash is anchored to the directory of the file that declared it, one without is matched against the last component of a path at any depth below that directory, `**` crosses a directory only where it stands as a whole component, a bracket expression never matches a slash, and a pattern ending in `/` can only mean a directory and so names no file. A `[attr]` line defines a macro, and is counted only where git reads one — the top-level file, the git directory's, and the one `core.attributesFile` names — with `binary` defined before any of them, as git defines it. gitattributes has no negative patterns: a line whose pattern begins with `!` decides nothing and is reported in `Ignored`, naming the file and the line that carried it.
 
 `Check` answers every attribute for one path, in the words `git check-attr` prints for it, and `Files` lists what the walk found: the files of the work tree, with the git directory, any directory named `.git` and symlinked directories left out. Patterns are matched and paths are read; no value an attribute carries is ever run.
+
+### Attributes that come from a tree
+
+`attr.tree`, and `GIT_ATTR_SOURCE` in the environment a git run would see, put the `.gitattributes` of a committed tree in place of the ones the work tree carries. gitdisarm reads them as data: the name is resolved against the git directory — a whole object name on its own, or a ref read from its loose file or from `packed-refs`, with symbolic refs followed and a name that is no ref name at all refused rather than turned into a path — and every object the tree leads to is inflated from its own loose file with `compress/zlib`. The environment outweighs the configuration, as it does for git. The files of the work tree remain the paths the attributes decide for, and `$GIT_DIR/info/attributes` and `core.attributesFile` are still read: only where the per-directory attributes come from changes, and a source read from a tree is named `<tree>:<path>` in `Sources`.
+
+An object that is packed, missing or malformed is one this cannot read — and a repository whose attributes cannot be read is not a repository that binds nothing. `AttrTreeUnreadable` says that a tree was named and could not be read, `AttrTreeReason` says why, and `Report` then returns every `filter`, `diff` and `merge` driver the configuration defines as armed for every path, with `EveryPath` set and the whole work tree as its files. Failing closed is the point: a repository can put its attributes where this cannot read them, but it cannot thereby hide its drivers.
 
 ## Command `gitdisarm`
 
@@ -151,6 +157,14 @@ git check-attr -a -z -- <every file of the checkout>
 ```
 
 has to print, path by path, exactly what `gitattr.Check` decides — so the files a driver is reported as armed on are the files git would hand it.
+
+The same question is then asked of a committed tree. A checkout is committed, its files are rewritten to say something else, and
+
+```
+git -c attr.tree=HEAD check-attr -a -z -- <every file of the checkout>
+```
+
+has to print what `Check` decides when `attr.tree` names that tree — so an answer that came from the files cannot be mistaken for one that came from the tree. Not every git honours `attr.tree`: 2.40.0 reads the files regardless, 2.50.1 reads the tree. When the pinned binary answers from the files, the test skips with its version in the message rather than requiring agreement git never offered.
 
 Run the tests with `go test ./...`, or pin the binary first: `GITDISARM_GIT=/usr/bin/git go test ./...`.
 
