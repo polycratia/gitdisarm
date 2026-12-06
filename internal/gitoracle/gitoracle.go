@@ -85,9 +85,26 @@ func Find() (*Oracle, error) {
 func (o *Oracle) Close() error { return os.RemoveAll(o.Home) }
 
 // List reports the keys git reads from the configuration file at an absolute
-// path. A file git refuses yields a *RefusedError.
-func (o *Oracle) List(file string) ([]Entry, error) {
-	out, err := o.run("config", "--file", file, "--list", "--show-origin", "--null")
+// path, without following the includes it carries. A file git refuses yields a
+// *RefusedError.
+func (o *Oracle) List(file string) ([]Entry, error) { return o.list(file, false) }
+
+// ListIncludes reports the keys git reads from the configuration file at an
+// absolute path when it follows every include directive the file carries:
+//
+//	git config --file <file> --list --show-origin --null --includes
+//
+// Each entry keeps the origin git read it from, so an included file's keys can
+// be told from the including one's. A chain git refuses to follow, which is
+// how it answers a circular include as well, yields a *RefusedError.
+func (o *Oracle) ListIncludes(file string) ([]Entry, error) { return o.list(file, true) }
+
+func (o *Oracle) list(file string, includes bool) ([]Entry, error) {
+	args := []string{"config", "--file", file, "--list", "--show-origin", "--null"}
+	if includes {
+		args = append(args, "--includes")
+	}
+	out, err := o.run(args...)
 	if err != nil {
 		return nil, err
 	}
