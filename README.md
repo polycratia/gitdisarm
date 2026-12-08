@@ -17,6 +17,24 @@ entries, err := gitconfig.Parse(f, ".git/config")
 
 Each entry carries its section, subsection, key, value, file and line, in the order the file declared it, so a later pass can decide which keys name a program.
 
+### The files a configuration pulls in
+
+A repository's configuration is not one file. `gitconfig.Load` reads `<gitDir>/config` and every file its `include.path` directives name, in the order git applies them:
+
+```go
+entries, report, err := gitconfig.Load(l.GitDir, l.Worktree)
+```
+
+- a relative path is taken against the directory of the file that named it, an absolute one stands on its own, and a leading `~` is the home directory;
+- an included file's entries are spliced in where its directive stood, so what a file declares after an include still wins, and every entry keeps the file and the line it was declared in;
+- a path that names no readable file is skipped, exactly as git skips it, and is listed in `report.Missing` rather than silently dropped;
+- nesting deeper than git reads yields `ErrIncludeDepth` at `MaxIncludeDepth`, and a file that includes itself through any chain yields `ErrIncludeCycle`, which is where git stops as well;
+- `report.Files` is every file that was read, in reading order, beginning with the one `Load` was asked for.
+
+An include that resolves outside the work tree and the git directory both is reported in `report.IncludesOutside`, naming the file and line that carried the directive and the path it led to. A repository that arrived as files can reach for configuration the checkout does not hold — a `~/.gitconfig-extra`, a path beside the tree — and a report that showed only what the checkout carries would not be showing what a git run would read. A `includeIf` condition is decided for this checkout the same way, and a condition this reader does not know is false, as it is for git.
+
+Paths are resolved and conditions are evaluated; no value a configuration carries is ever run.
+
 ## Package `catalog`
 
 The second piece is the catalog of keys that make git run something, held as data: one row per key pattern, with the family it belongs to, the earliest git version that reads it, and the override that disarms it. The catalog carries its own `Version` and the git version its rows were read from.
@@ -139,6 +157,14 @@ git config --file <file> --list --show-origin --null
 with `GIT_CONFIG_NOSYSTEM=1` and `HOME` pointing at a throwaway directory, so the listing can only come from the file under test. The oracle only lists: no value in a configuration is ever run as a program.
 
 The differential test writes synthetic configurations into a temporary directory and requires `Parse` to return exactly the keys and values git reports for them, and to refuse every file git refuses. With no git binary available it skips with an explicit message rather than passing quietly.
+
+The same oracle follows the includes:
+
+```
+git config --file <file> --list --show-origin --null --includes
+```
+
+A synthetic checkout whose configuration includes a file that includes another, a path that names no file, and a file outside the checkout requires `Load` to return exactly the keys git lists, in git's order, each with the origin git read it from — so an included file's keys cannot be reported as the including file's, and the path git skipped is the one reported as missing. The chain is then written one include deeper than git reads, and git's refusal has to fall where `ErrIncludeDepth` falls; a file that includes itself, and two that include each other, have to be refused by git as well as by `ErrIncludeCycle`.
 
 The same oracle answers how git reads one value as a boolean:
 
