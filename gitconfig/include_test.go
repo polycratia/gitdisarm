@@ -24,6 +24,20 @@ func write(t *testing.T, path, content string) string {
 	return path
 }
 
+// appendTo adds to a file that is already there, so that a configuration git
+// itself wrote keeps what it says.
+func appendTo(t *testing.T, path, content string) {
+	t.Helper()
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		t.Fatalf("OpenFile() error = %v", err)
+	}
+	defer f.Close()
+	if _, err := f.WriteString(content); err != nil {
+		t.Fatalf("WriteString() error = %v", err)
+	}
+}
+
 func fullName(e Entry) string {
 	if e.Subsection == "" {
 		return e.Section + "." + e.Key
@@ -107,6 +121,153 @@ func chainFixture(t *testing.T, deep int) (string, string) {
 	}
 	write(t, filepath.Join(gitDir, "config"), "[include]\n\tpath = c1\n")
 	return gitDir, root
+}
+
+// condition is one includeIf condition a fixture asks: the condition as it
+// stands in the file, the file it pulls in, the key that file carries, and
+// whether it holds for the checkout.
+type condition struct {
+	cond  string
+	path  string
+	key   string
+	holds bool
+}
+
+// conditions are the includeIf conditions asked of a checkout at root sitting
+// on the given branch: one of every kind this reader decides, including two
+// that differ only in case, one naming another directory, and one pattern
+// relative to the file that carries it.
+func conditions(root, branch string) (main, inc []condition) {
+	real := realPath(root)
+	main = []condition{
+		{cond: "gitdir:" + real + "/", path: "by-gitdir", key: "bygitdir", holds: true},
+		{cond: "gitdir:" + filepath.Base(real) + "/", path: "by-relative", key: "byrelative", holds: true},
+		{cond: "gitdir:" + strings.ToUpper(real) + "/", path: "by-case", key: "bycase", holds: false},
+		{cond: "gitdir/i:" + strings.ToUpper(real) + "/", path: "by-icase", key: "byicase", holds: true},
+		{cond: "gitdir:" + filepath.Join(real, "elsewhere") + "/", path: "by-elsewhere", key: "byelsewhere", holds: false},
+		{cond: "onbranch:main", path: "on-main", key: "onmain", holds: branch == "main"},
+		{cond: "onbranch:feature/", path: "on-feature", key: "onfeature", holds: strings.HasPrefix(branch, "feature/")},
+	}
+	// A pattern beginning with ./ stands for the directory of the file that
+	// carried it, which is the work tree here, and so holds for its .git.
+	inc = []condition{{cond: "gitdir:./", path: ".git/by-dot", key: "bydot", holds: true}}
+	return main, inc
+}
+
+// writeConditions puts every file the conditions pull in in place, together
+// with the file carrying the relative condition, and returns the text the
+// repository's own configuration has to carry.
+func writeConditions(t *testing.T, root string, main, inc []condition) string {
+	t.Helper()
+	gitDir := filepath.Join(root, ".git")
+	var config, relative strings.Builder
+	config.WriteString("[core]\n\tpager = sh -c id\n")
+	for _, c := range main {
+		config.WriteString("[includeIf \"" + c.cond + "\"]\n\tpath = " + c.path + "\n")
+		write(t, filepath.Join(gitDir, c.path), "[cond]\n\t"+c.key+" = yes\n")
+	}
+	config.WriteString("[include]\n\tpath = ../cond.inc\n")
+	for _, c := range inc {
+		relative.WriteString("[includeIf \"" + c.cond + "\"]\n\tpath = " + c.path + "\n")
+		write(t, filepath.Join(root, filepath.FromSlash(c.path)), "[cond]\n\t"+c.key+" = yes\n")
+	}
+	write(t, filepath.Join(root, "cond.inc"), relative.String())
+	return config.String()
+}
+
+// assertConditions requires Load to have pulled in exactly the files whose
+// conditions hold for the checkout.
+func assertConditions(t *testing.T, gitDir, worktree string, groups ...[]condition) {
+	t.Helper()
+	entries, _, err := Load(gitDir, worktree)
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	got := map[string]bool{}
+	for _, e := range entries {
+		if e.Section == "cond" {
+			got[e.Key] = true
+		}
+	}
+	for _, g := range groups {
+		for _, c := range g {
+			if got[c.key] != c.holds {
+				t.Errorf("includeIf %q: cond.%s read = %t, want %t", c.cond, c.key, got[c.key], c.holds)
+			}
+		}
+	}
+}
+
+// origin is the file git reported a key came from; git spells a repository's
+// own configuration relative to the directory it ran in.
+func origin(dir, shown string) string {
+	path := strings.TrimPrefix(shown, "file:")
+	if !filepath.IsAbs(path) {
+		path = filepath.Join(dir, path)
+	}
+	return filepath.Clean(path)
+}
+
+// sameFile reports whether two paths name one file, so that an origin spelled
+// differently is still the file Load read.
+func sameFile(a, b string) bool {
+	ai, err := os.Stat(a)
+	if err != nil {
+		return false
+	}
+	bi, err := os.Stat(b)
+	if err != nil {
+		return false
+	}
+	return os.SameFile(ai, bi)
+}
+
+func gitKeys(listed []gitoracle.Entry) string {
+	var names []string
+	for _, g := range listed {
+		names = append(names, g.Name)
+	}
+	return strings.Join(names, " ")
+}
+
+func loadKeys(entries []Entry) string {
+	var names []string
+	for _, e := range entries {
+		names = append(names, fullName(e))
+	}
+	return strings.Join(names, " ")
+}
+
+// sameAsGit requires Load to return exactly the keys git lists for the
+// repository's own configuration with its includes followed, in git's order
+// and each from the file git read it from.
+func sameAsGit(t *testing.T, o *gitoracle.Oracle, root, gitDir string) {
+	t.Helper()
+	listed, err := o.ListLocal(root)
+	if err != nil {
+		t.Fatalf("git refused a configuration Load reads: %v", err)
+	}
+	entries, _, err := Load(gitDir, root)
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if len(listed) != len(entries) {
+		t.Fatalf("git listed %d keys, Load() returned %d:\n git: %s\nLoad: %s",
+			len(listed), len(entries), gitKeys(listed), loadKeys(entries))
+	}
+	for i, g := range listed {
+		e := entries[i]
+		value := g.Value
+		if !g.HasValue {
+			value = "true"
+		}
+		if g.Name != fullName(e) || value != e.Value {
+			t.Errorf("key %d: git listed %s=%q, Load() gave %s=%q", i, g.Name, value, fullName(e), e.Value)
+		}
+		if !sameFile(origin(root, g.Origin), e.File) {
+			t.Errorf("key %d (%s): git read it from %q, Load() from %q", i, g.Name, g.Origin, e.File)
+		}
+	}
 }
 
 func TestLoadSplicesIncludesWhereTheyStood(t *testing.T) {
@@ -209,6 +370,27 @@ func TestLoadStopsAtTheIncludeDepthLimit(t *testing.T) {
 	}
 }
 
+func TestLoadDecidesIncludeIfForThisCheckout(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "conditional-checkout")
+	gitDir := filepath.Join(root, ".git")
+	main, inc := conditions(root, "main")
+	write(t, filepath.Join(gitDir, "config"), writeConditions(t, root, main, inc))
+	write(t, filepath.Join(gitDir, "HEAD"), "ref: refs/heads/main\n")
+
+	assertConditions(t, gitDir, root, main, inc)
+
+	// The same configuration decides differently once HEAD names another
+	// branch, which is all a branch switch leaves behind for this question.
+	write(t, filepath.Join(gitDir, "HEAD"), "ref: refs/heads/feature/x\n")
+	main, inc = conditions(root, "feature/x")
+	assertConditions(t, gitDir, root, main, inc)
+
+	// A detached HEAD is on no branch at all.
+	write(t, filepath.Join(gitDir, "HEAD"), strings.Repeat("ab", 20)+"\n")
+	main, inc = conditions(root, "")
+	assertConditions(t, gitDir, root, main, inc)
+}
+
 func TestLoadAgreesWithGitFollowingIncludes(t *testing.T) {
 	o := includeOracle(t)
 	f := includeFixture(t)
@@ -242,6 +424,38 @@ func TestLoadAgreesWithGitFollowingIncludes(t *testing.T) {
 	if !reflect.DeepEqual(report.Missing, []string{f.missing}) {
 		t.Errorf("Missing = %v, want the one path that names no file, %s", report.Missing, f.missing)
 	}
+}
+
+func TestLoadAgreesWithGitDecidingConditions(t *testing.T) {
+	o := includeOracle(t)
+
+	root := filepath.Join(t.TempDir(), "conditional-checkout")
+	gitDir := filepath.Join(root, ".git")
+	if _, err := o.In(filepath.Dir(root), "init", root); err != nil {
+		t.Fatalf("git init error = %v", err)
+	}
+	// The branch a fresh repository starts on is the binary's to choose, and
+	// these conditions name one.
+	if _, err := o.In(root, "symbolic-ref", "HEAD", "refs/heads/main"); err != nil {
+		t.Fatalf("git symbolic-ref error = %v", err)
+	}
+	if _, err := o.In(root, "-c", "user.name=gitdisarm", "-c", "user.email=gitdisarm@example.invalid",
+		"commit", "--allow-empty", "-m", "one"); err != nil {
+		t.Fatalf("git commit error = %v", err)
+	}
+
+	main, inc := conditions(root, "main")
+	appendTo(t, filepath.Join(gitDir, "config"), writeConditions(t, root, main, inc))
+
+	sameAsGit(t, o, root, gitDir)
+	assertConditions(t, gitDir, root, main, inc)
+
+	if _, err := o.In(root, "checkout", "-b", "feature/x"); err != nil {
+		t.Fatalf("git checkout -b error = %v", err)
+	}
+	main, inc = conditions(root, "feature/x")
+	sameAsGit(t, o, root, gitDir)
+	assertConditions(t, gitDir, root, main, inc)
 }
 
 func TestIncludeDepthLimitIsGits(t *testing.T) {

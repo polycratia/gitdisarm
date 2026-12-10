@@ -99,6 +99,25 @@ func (o *Oracle) List(file string) ([]Entry, error) { return o.list(file, false)
 // how it answers a circular include as well, yields a *RefusedError.
 func (o *Oracle) ListIncludes(file string) ([]Entry, error) { return o.list(file, true) }
 
+// ListLocal reports the keys git reads from the configuration of the
+// repository holding dir, with every include and includeIf directive followed:
+//
+//	git config --local --list --show-origin --null --includes
+//
+// git is run from inside the repository, which is the only way an includeIf
+// condition about a checkout — gitdir:, gitdir/i:, onbranch: — is decidable at
+// all. Only the repository's own configuration is listed: the system file is
+// off and the home directory is a throwaway one. The origin of a key read from
+// the repository's own file is the path git spells it with, which may be
+// relative to dir.
+func (o *Oracle) ListLocal(dir string) ([]Entry, error) {
+	out, err := o.runIn(dir, "config", "--local", "--list", "--show-origin", "--null", "--includes")
+	if err != nil {
+		return nil, err
+	}
+	return parseList(out)
+}
+
 func (o *Oracle) list(file string, includes bool) ([]Entry, error) {
 	args := []string{"config", "--file", file, "--list", "--show-origin", "--null"}
 	if includes {
