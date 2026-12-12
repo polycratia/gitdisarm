@@ -31,7 +31,19 @@ entries, report, err := gitconfig.Load(l.GitDir, l.Worktree)
 - nesting deeper than git reads yields `ErrIncludeDepth` at `MaxIncludeDepth`, and a file that includes itself through any chain yields `ErrIncludeCycle`, which is where git stops as well;
 - `report.Files` is every file that was read, in reading order, beginning with the one `Load` was asked for.
 
-An include that resolves outside the work tree and the git directory both is reported in `report.IncludesOutside`, naming the file and line that carried the directive and the path it led to. A repository that arrived as files can reach for configuration the checkout does not hold — a `~/.gitconfig-extra`, a path beside the tree — and a report that showed only what the checkout carries would not be showing what a git run would read. A `includeIf` condition is decided for this checkout the same way, and a condition this reader does not know is false, as it is for git.
+An include that resolves outside the work tree and the git directory both is reported in `report.IncludesOutside`, naming the file and line that carried the directive and the path it led to. A repository that arrived as files can reach for configuration the checkout does not hold — a `~/.gitconfig-extra`, a path beside the tree — and a report that showed only what the checkout carries would not be showing what a git run would read.
+
+### The conditions a configuration asks
+
+An `includeIf` directive carries a condition, and the file it names is read only where that condition holds for the checkout `Load` was asked about. Each kind is decided the way git decides it:
+
+- `gitdir:<pattern>` is matched against the checkout's git directory, with `~` for the home directory, a pattern beginning with `./` standing for the directory of the file that carried it, any other relative pattern matched at any depth because git prepends `**/` to it, and a pattern ending in `/` standing for everything below it because git appends `**`;
+- `gitdir/i:<pattern>` asks the same question with both sides folded, so a pattern differing from the path only in case holds where the case-sensitive one does not;
+- `onbranch:<pattern>` is matched against the branch `HEAD` names, under the same trailing-slash rule, so `onbranch:feature/` holds for every branch below `feature/`. A detached `HEAD` is on no branch at all and no `onbranch:` condition holds for it — and `HEAD` is all a branch switch leaves behind for this question, which is why the same configuration decides differently after one;
+- `hasconfig:remote.*.url:<pattern>` is matched against the URL of every remote the configuration declares, which takes walking the files once before the question can be answered, because the URL a condition asks about may be declared after it or in a file it pulls in;
+- a condition this reader does not know is false, as it is for git.
+
+Patterns are matched as git's own matcher matches them for these conditions: `*` and `?` stop at a slash, a `**` standing as a whole path component crosses slashes, a bracket expression behaves as in a shell and never matches a slash, and a backslash escapes the character after it.
 
 Paths are resolved and conditions are evaluated; no value a configuration carries is ever run.
 
@@ -165,6 +177,14 @@ git config --file <file> --list --show-origin --null --includes
 ```
 
 A synthetic checkout whose configuration includes a file that includes another, a path that names no file, and a file outside the checkout requires `Load` to return exactly the keys git lists, in git's order, each with the origin git read it from — so an included file's keys cannot be reported as the including file's, and the path git skipped is the one reported as missing. The chain is then written one include deeper than git reads, and git's refusal has to fall where `ErrIncludeDepth` falls; a file that includes itself, and two that include each other, have to be refused by git as well as by `ErrIncludeCycle`.
+
+The conditions are checked in a repository git itself made, where
+
+```
+git config --local --list --show-origin --null --includes
+```
+
+is run from inside the checkout — the only place a condition about a checkout is decidable at all. One condition of every kind this reader decides is asked of it: the git directory by its own path, by a relative pattern, and by a pattern that differs from it only in case, in `gitdir:` and in `gitdir/i:` both; a pattern naming another directory; a branch by name and a branch by prefix; and a `gitdir:./` carried by a file beside the tree, which stands for that file's own directory. `Load` has to come back with exactly the keys git lists, in git's order and each from the file git read it from — so a condition that holds for git and not here, or here and not for git, is a failure rather than a difference nobody sees. Then `git checkout -b feature/x` is run and the same question is asked again, so that the conditions which turn over are the ones a branch switch turns over; a detached `HEAD` is asked for too, and no `onbranch:` condition holds for it.
 
 The same oracle answers how git reads one value as a boolean:
 
