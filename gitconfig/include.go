@@ -76,6 +76,9 @@ type loader struct {
 	// prepass is set while remote URLs are being collected, when a hasconfig
 	// condition is taken to hold so that the question cannot ask itself.
 	prepass bool
+	// conditional is set while reading a file an includeIf pulled in, whose own
+	// remotes cannot decide the condition that read it.
+	conditional bool
 }
 
 func (l *loader) read(file string, depth int) error {
@@ -97,7 +100,10 @@ func (l *loader) read(file string, depth int) error {
 	defer func() { l.chain = l.chain[:len(l.chain)-1] }()
 	for _, e := range entries {
 		l.entries = append(l.entries, e)
-		path, ok := l.includePath(e)
+		if l.prepass && !l.conditional && isRemoteURL(e) {
+			l.urls = append(l.urls, e.Value)
+		}
+		path, conditional, ok := l.includePath(e)
 		if !ok {
 			continue
 		}
@@ -108,11 +114,21 @@ func (l *loader) read(file string, depth int) error {
 		if l.outside(path) {
 			l.report.IncludesOutside = append(l.report.IncludesOutside, Outside{From: file, Line: e.Line, Path: path})
 		}
-		if err := l.read(path, depth+1); err != nil {
+		if err := l.enter(path, depth+1, conditional); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+// enter reads an included file, remembering whether a condition is what pulled
+// it in: the remotes of such a file cannot decide a hasconfig condition, and
+// neither can those of the files it pulls in itself.
+func (l *loader) enter(file string, depth int, conditional bool) error {
+	was := l.conditional
+	l.conditional = was || conditional
+	defer func() { l.conditional = was }()
+	return l.read(file, depth)
 }
 
 func parseFile(file string) ([]Entry, error) {
@@ -135,24 +151,25 @@ func readable(path string) bool {
 }
 
 // includePath answers whether an entry is an include that applies to this
-// checkout, and the file it names.
-func (l *loader) includePath(e Entry) (string, bool) {
+// checkout, the file it names, and whether a condition is what pulled it in.
+func (l *loader) includePath(e Entry) (path string, conditional, ok bool) {
 	if e.Key != "path" || e.Value == "" {
-		return "", false
+		return "", false, false
 	}
 	switch e.Section {
 	case "include":
 		if e.Subsection != "" {
-			return "", false
+			return "", false, false
 		}
 	case "includeif":
 		if !l.holds(e.Subsection, e.File) {
-			return "", false
+			return "", false, false
 		}
+		conditional = true
 	default:
-		return "", false
+		return "", false, false
 	}
-	return resolveInclude(e.Value, e.File), true
+	return resolveInclude(e.Value, e.File), conditional, true
 }
 
 // resolveInclude expands an include path the way git does: ~ for the home
@@ -220,6 +237,9 @@ func (l *loader) branchMatches(pattern string) bool {
 	return wildmatch(pattern, l.branch, false)
 }
 
+// remoteURLMatches answers a hasconfig:remote.*.url: condition from the URL of
+// every remote the configuration declares, which has to be gathered before the
+// question can be answered at all.
 func (l *loader) remoteURLMatches(pattern string) bool {
 	if l.prepass {
 		return true
@@ -237,7 +257,11 @@ func (l *loader) remoteURLMatches(pattern string) bool {
 
 // remoteURLs walks the same files once more for every remote.<name>.url, as
 // git does before it can answer a hasconfig condition: the URL a condition
-// asks about may be declared after it, or in a file it pulls in.
+// asks about may be declared after it, or in a file an unconditional include
+// pulls in. A file an includeIf pulled in is walked too, for the includes it
+// carries, but its own remotes are not counted: they would decide the
+// condition that read them, which is why git refuses such a configuration
+// outright instead.
 func (l *loader) remoteURLs() []string {
 	pre := &loader{
 		gitDir:   l.gitDir,
@@ -248,13 +272,11 @@ func (l *loader) remoteURLs() []string {
 		prepass:  true,
 	}
 	_ = pre.read(pre.root, 0)
-	var urls []string
-	for _, e := range pre.entries {
-		if e.Section == "remote" && e.Subsection != "" && e.Key == "url" {
-			urls = append(urls, e.Value)
-		}
-	}
-	return urls
+	return pre.urls
+}
+
+func isRemoteURL(e Entry) bool {
+	return e.Section == "remote" && e.Subsection != "" && e.Key == "url"
 }
 
 // outside reports whether a path lies outside the work tree and the git
