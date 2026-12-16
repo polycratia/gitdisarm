@@ -9,12 +9,15 @@ import (
 
 // hasconfigConditions are the remote-URL conditions asked of the configuration
 // writeHasconfig writes: one glob a declared remote matches, one no remote
-// matches, and one matching a remote the file declares below the condition
-// itself, which git answers from all the same.
+// matches, one matching a remote the file declares below the condition itself,
+// one matching a remote an unconditional include brought in, and one whose *
+// stops at the slash the matching URL carries, as git matches these patterns.
 var hasconfigConditions = []condition{
 	{cond: "hasconfig:remote.*.url:https://github.com/**", path: "by-match", key: "bymatch", holds: true},
 	{cond: "hasconfig:remote.*.url:https://gitlab.invalid/**", path: "by-miss", key: "bymiss", holds: false},
 	{cond: "hasconfig:remote.*.url:ssh://git@later.invalid/**", path: "by-later", key: "bylater", holds: true},
+	{cond: "hasconfig:remote.*.url:https://included.invalid/**", path: "by-included", key: "byincluded", holds: true},
+	{cond: "hasconfig:remote.*.url:https://github.com/*", path: "by-pathname", key: "bypathname", holds: false},
 }
 
 // writeHasconfig puts the files those conditions pull in in place and returns
@@ -24,6 +27,10 @@ func writeHasconfig(t *testing.T, gitDir string) string {
 	var config strings.Builder
 	config.WriteString("[remote \"origin\"]\n\turl = https://github.com/polycratia/gitdisarm.git\n")
 	config.WriteString("[remote \"other\"]\n\turl = ssh://git@example.invalid/other.git\n")
+	// A remote an unconditional include brings in is one these conditions are
+	// answered from, which is why the files are walked before any is asked.
+	write(t, filepath.Join(gitDir, "remote.inc"), "[remote \"included\"]\n\turl = https://included.invalid/x.git\n")
+	config.WriteString("[include]\n\tpath = remote.inc\n")
 	for _, c := range hasconfigConditions {
 		config.WriteString("[includeIf \"" + c.cond + "\"]\n\tpath = " + c.path + "\n")
 		write(t, filepath.Join(gitDir, c.path), "[cond]\n\t"+c.key+" = yes\n")
