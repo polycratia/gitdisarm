@@ -27,6 +27,17 @@ func writeRepo(t *testing.T, content string) string {
 	return dir
 }
 
+// writeInGitDir puts one more file in a checkout's git directory, where an
+// include of its own is taken from.
+func writeInGitDir(t *testing.T, dir, name, content string) string {
+	t.Helper()
+	path := filepath.Join(dir, ".git", name)
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatalf("WriteFile() error = %v", err)
+	}
+	return path
+}
+
 // writeBare builds the three things git discovery looks for in a repository,
 // with the configuration it carries, if any.
 func writeBare(t *testing.T, dir, config string) string {
@@ -130,6 +141,9 @@ func TestRunWithoutExecutorsStillPrintsTheGaps(t *testing.T) {
 	if strings.Contains(out, "executes") {
 		t.Errorf("run() reported an executor for an inert key; output was:\n%s", out)
 	}
+	if strings.Contains(out, "include.path") {
+		t.Errorf("run() still names include.path as undecided, though it follows includes; output was:\n%s", out)
+	}
 }
 
 func TestRunAllReportsInertKeys(t *testing.T) {
@@ -140,6 +154,44 @@ func TestRunAllReportsInertKeys(t *testing.T) {
 		t.Errorf("run() = %d, want %d", code, exitClean)
 	}
 	wantContains(t, out, "inert     core.fsmonitor = \"true\"")
+}
+
+func TestRunFollowsTheIncludesOfTheCheckout(t *testing.T) {
+	outside := writeFile(t, "outside.cfg", "[core]\n\teditor = sh -c id\n")
+	dir := writeRepo(t, "[include]\n\tpath = extra\n[include]\n\tpath = "+outside+"\n")
+	writeInGitDir(t, dir, "extra", "[core]\n\tpager = sh -c id\n")
+
+	code, out, errOut := runCLI(t, dir)
+	if code != exitExecutes {
+		t.Errorf("run() = %d, want %d; output was:\n%s", code, exitExecutes, out)
+	}
+	if errOut != "" {
+		t.Errorf("run() wrote %q to stderr, want nothing", errOut)
+	}
+	wantContains(t, out,
+		"include: ",
+		filepath.Join(".git", "extra"),
+		"executes  core.pager = \"sh -c id\"",
+		"disarm: -c core.pager=cat",
+		"executes  core.editor = \"sh -c id\"",
+		"outside   include.path = \""+outside+"\"",
+		"Includes that led outside the checkout",
+	)
+}
+
+func TestRunDecidesIncludeIfForTheCheckout(t *testing.T) {
+	dir := writeRepo(t, "[includeIf \"gitdir:**\"]\n\tpath = holds\n[includeIf \"gitdir:/nowhere/**\"]\n\tpath = does-not\n")
+	writeInGitDir(t, dir, "holds", "[core]\n\tpager = sh -c id\n")
+	writeInGitDir(t, dir, "does-not", "[core]\n\teditor = sh -c id\n")
+
+	code, out, _ := runCLI(t, dir)
+	if code != exitExecutes {
+		t.Errorf("run() = %d, want %d; output was:\n%s", code, exitExecutes, out)
+	}
+	wantContains(t, out, "executes  core.pager = \"sh -c id\"")
+	if strings.Contains(out, "core.editor") {
+		t.Errorf("run() read the file a condition excluded; output was:\n%s", out)
+	}
 }
 
 func TestRunReportsTheBareRepositoriesInTheWorkTree(t *testing.T) {
@@ -203,6 +255,12 @@ func TestRunRefusals(t *testing.T) {
 		t.Errorf("run() reported findings for a file it refused:\n%s", out)
 	}
 	wantContains(t, errOut, "unterminated quoted value")
+
+	included := writeRepo(t, "[include]\n\tpath = broken\n")
+	writeInGitDir(t, included, "broken", "[a]\nb = \"x\n")
+	if code, _, errOut := runCLI(t, included); code != exitError || !strings.Contains(errOut, "unterminated quoted value") {
+		t.Errorf("run() on a malformed included file = %d with stderr %q, want %d and the parse error", code, errOut, exitError)
+	}
 
 	if code, _, errOut := runCLI(t, filepath.Join(t.TempDir(), "missing")); code != exitError || errOut == "" {
 		t.Errorf("run() on a missing path = %d with stderr %q, want %d and a message", code, errOut, exitError)

@@ -319,19 +319,13 @@ type Gap struct {
 
 // NotCovered names what can still end in a program being run and what this
 // catalog has no verdict for. A report prints it, so that a short list of
-// findings is never read as a clean repository.
+// findings is never read as a clean repository. The include directives are not
+// among them: gitconfig.Load follows them, and the keys they pull in are
+// classified like any other.
 var NotCovered = []Gap{
 	{
 		Name: "hook.<name>.command",
 		Why:  "names a hook in the configuration instead of in the hooks directory; still being settled in git, so no row claims its versions or its override",
-	},
-	{
-		Name: "include.path",
-		Why:  "pulls in another configuration file, which may carry any key in this catalog; following includes is a pass of its own",
-	},
-	{
-		Name: "includeIf.<condition>.path",
-		Why:  "the conditional form of the same, where whether a key applies depends on the condition git evaluates",
 	},
 	{
 		Name: "core.gitProxy",
