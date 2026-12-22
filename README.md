@@ -64,7 +64,7 @@ Whether a value is a boolean is git's own question, not a guess: `true`, `yes`, 
 
 A key no row covers, inside a family whose drivers are nothing but the programs their keys name — `filter.<driver>.*`, `diff.<driver>.*`, `merge.<driver>.*`, `gpg.*` — is answered `executes` anyway, with an override that empties it. Everything else is `unknown` and says so, rather than being quietly called safe.
 
-`NotCovered` names what can still end in a program being run and what the catalog has no verdict for: `hook.<name>.command`, `include.path`, `core.gitProxy`, `uploadpack.packObjectsHook`, a template directory, the executables already sitting in `.git/hooks`. It is exported so a report can print it, because a short list of findings must never read as a clean repository.
+`NotCovered` names what can still end in a program being run and what the catalog has no verdict for: `hook.<name>.command`, `core.gitProxy`, `uploadpack.packObjectsHook`, a template directory, the executables already sitting in `.git/hooks`. It is exported so a report can print it, because a short list of findings must never read as a clean repository. The include directives are not among them: `gitconfig.Load` follows them, and the keys they pull in are classified like any other.
 
 ## Package `repo`
 
@@ -153,6 +153,17 @@ Not decided here, and still able to end in a program being run:
 ```
 
 With no argument it reads `.git/config` in the current directory; a directory argument is read the same way, or as a bare repository's own config file, and anything else is read as a configuration file. `-all` reports the covered keys that name no program as well. Overrides that belong to the command rather than to git, such as `--no-ext-diff`, are listed apart from the `-c` ones.
+
+A directory is read together with every file its `include.path` and `includeIf` directives pull in, each condition decided for that checkout. Every included file is named, and its keys are classified with the rest. A single configuration file is read on its own: it belongs to no checkout, so its includes are not followed and its conditions are not decided.
+
+An include that led outside the checkout is reported as a finding of its own, and listed again at the end of the report:
+
+```
+outside   include.path = "/home/someone/.gitconfig-extra"
+          named by /srv/arrived-as-files/.git/config:4, outside the work tree and the git directory both
+```
+
+It does not change the exit status by itself; a key in that file that names a program does, as it would anywhere else.
 
 A directory is also walked for the repositories sitting in its work tree. Each one is named by its path, its own configuration is classified alongside the checkout's, the report ends by listing them together, and `-c safe.bareRepository=explicit` joins the invocation that disarms the lot.
 
